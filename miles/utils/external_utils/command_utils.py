@@ -114,7 +114,13 @@ def execute_train(
     master_addr = os.environ.get("MASTER_ADDR", "127.0.0.1")
 
     train_backend_fsdp = "--train-backend fsdp" in train_args
-    assert train_backend_fsdp == (megatron_model_type is None)
+    use_megatron_bridge = "--megatron-to-hf-mode bridge" in train_args
+    if train_backend_fsdp:
+        assert megatron_model_type is None
+    else:
+        assert (
+            megatron_model_type is not None or use_megatron_bridge
+        ), "megatron_model_type is required for Megatron unless --megatron-to-hf-mode bridge is enabled."
 
     exec_command(
         "pkill -9 sglang; "

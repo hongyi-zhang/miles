@@ -1440,7 +1440,12 @@ def parse_args(add_custom_arguments=None):
         args = megatron_parse_args(extra_args_provider=add_miles_arguments)
         if args.hf_checkpoint:
             hf_config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
-            hf_validate_args(args, hf_config)
+            if args.megatron_to_hf_mode == "bridge":
+                logger.info(
+                    "Skipping hf_validate_args in bridge mode; model structure is provided by Megatron Bridge."
+                )
+            else:
+                hf_validate_args(args, hf_config)
 
         args.rank = 0
         args.world_size = args.actor_num_nodes * args.actor_num_gpus_per_node

@@ -3,7 +3,7 @@ import dataclasses
 from miles.utils import megatron_bridge_utils
 from miles.utils.iter_utils import chunk_named_params_by_size
 
-from ..megatron_to_hf import postprocess_hf_param
+from ..megatron_to_hf import postprocess_hf_param, quantize_params
 from ..misc_utils import strip_param_name_prefix
 from .hf_weight_iterator_base import HfWeightIteratorBase
 
@@ -19,28 +19,52 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         self._bridge = AutoBridge.from_hf_pretrained(self.args.hf_checkpoint, trust_remote_code=True)
 
     def get_hf_weight_chunks(self, megatron_local_weights):
-        # TODO support quantization (e.g. modify megatron-bridge to provide megatron param name)
         renamed_megatron_local_weights = {strip_param_name_prefix(k): v for k, v in megatron_local_weights.items()}
         with megatron_bridge_utils.patch_megatron_model(self.model):
             conversion_tasks = self._bridge.get_conversion_tasks(self.model)
             conversion_tasks = _process_conversion_tasks(conversion_tasks, renamed_megatron_local_weights)
 
             named_weights = self._bridge.export_hf_weights(self.model, cpu=False, conversion_tasks=conversion_tasks)
+            named_weights = self._iter_postprocessed_named_weights(named_weights)
+            yield from chunk_named_params_by_size(named_weights, chunk_size=self.args.update_weight_buffer_size)
 
-            named_weights = (
-                (
-                    hf_param_name,
-                    postprocess_hf_param(
-                        args=self.args,
-                        megatron_param_name=megatron_param_name,
-                        hf_param_name=hf_param_name,
-                        param=weight,
-                    ),
-                )
-                for hf_param_name, weight, megatron_param_name in named_weights
+    def _iter_postprocessed_named_weights(self, named_weights):
+        # The bridge exports weights following conversion task order, which keeps outputs
+        # from the same Megatron parameter contiguous. We stream group-by-group to avoid
+        # materializing full model weights in host memory.
+        current_megatron_param_name = None
+        converted_named_tensors = []
+
+        for hf_param_name, weight, megatron_param_name in named_weights:
+            processed_weight = postprocess_hf_param(
+                args=self.args,
+                megatron_param_name=megatron_param_name,
+                hf_param_name=hf_param_name,
+                param=weight,
             )
 
-            yield from chunk_named_params_by_size(named_weights, chunk_size=self.args.update_weight_buffer_size)
+            if current_megatron_param_name is None:
+                current_megatron_param_name = megatron_param_name
+
+            if megatron_param_name != current_megatron_param_name:
+                yield from self._finalize_converted_group(current_megatron_param_name, converted_named_tensors)
+                converted_named_tensors = []
+                current_megatron_param_name = megatron_param_name
+
+            converted_named_tensors.append((hf_param_name, processed_weight))
+
+        if converted_named_tensors:
+            yield from self._finalize_converted_group(current_megatron_param_name, converted_named_tensors)
+
+    def _finalize_converted_group(self, megatron_param_name, converted_named_tensors):
+        if self.quantization_config is not None:
+            converted_named_tensors = quantize_params(
+                args=self.args,
+                megatron_name=megatron_param_name,
+                converted_named_params=converted_named_tensors,
+                quantization_config=self.quantization_config,
+            )
+        yield from converted_named_tensors
 
 
 def _process_conversion_tasks(vanilla_conversion_tasks, new_weight_dict):
